@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+python-multipart
+PyJWT
+bcrypt
+chromadb>=1.0
+fastembed>=0.5
+pymupdf>=1.24
+youtube-transcript-api>=1.0
+openai>=1.50
+python-dotenv
