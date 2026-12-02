@@ -4,6 +4,7 @@ import re
 import sqlite3
 import threading
 import uuid
+import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,11 +15,14 @@ from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Uplo
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 import llm
 import rag
 import youtube
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logger = logging.getLogger("asklens")
 
 BASE_DIR = Path(__file__).parent
 DATA_DIR = Path(os.getenv("ASKLENS_DATA_DIR", BASE_DIR))  # tests point this at a temp folder
@@ -27,8 +31,14 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 rag.configure(DATA_DIR / "chroma_db")
 
-# Change SECRET_KEY before any real deployment (set it as an environment variable).
-SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me-before-deploying-1234567890")
+# Never use a predictable signing key in production. Local development gets an ephemeral key.
+_ENV = os.getenv("APP_ENV", "development").lower()
+SECRET_KEY = os.getenv("SECRET_KEY", "")
+if not SECRET_KEY:
+    if _ENV == "production":
+        raise RuntimeError("SECRET_KEY must be set when APP_ENV=production")
+    SECRET_KEY = uuid.uuid4().hex + uuid.uuid4().hex
+    logger.warning("SECRET_KEY is not set; using an ephemeral development key. Existing sessions will expire on restart.")
 ALGORITHM = "HS256"
 TOKEN_HOURS = 12
 MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
@@ -45,14 +55,17 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="AskLens API", lifespan=lifespan)
+app = FastAPI(title="AskLens API", version="1.0.0", lifespan=lifespan)
 
+_cors_origins = [origin.strip() for origin in os.getenv(
+    "CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
+).split(",") if origin.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=_cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 bearer = HTTPBearer(auto_error=False)
@@ -62,6 +75,8 @@ bearer = HTTPBearer(auto_error=False)
 def get_db():
     # check_same_thread=False: FastAPI may run the dependency and the async route in different threads
     conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -70,7 +85,10 @@ def get_db():
 
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS users (
@@ -114,6 +132,9 @@ def init_db():
         "UPDATE files SET status='failed', error='Interrupted by a server restart. Delete it and add it again.'"
         " WHERE status='processing'"
     )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_files_owner_status ON files(owner_id, status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_files_owner_uploaded ON files(owner_id, id DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_files_owner_video ON files(owner_id, video_id)")
     conn.commit()
     conn.close()
 
@@ -123,14 +144,16 @@ init_db()
 
 # ---------- schemas ----------
 class RegisterIn(BaseModel):
-    name: str
-    email: str
-    password: str
+    model_config = ConfigDict(str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=80)
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=8, max_length=128)
 
 
 class LoginIn(BaseModel):
-    email: str
-    password: str
+    model_config = ConfigDict(str_strip_whitespace=True)
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
 
 
 class VideoIn(BaseModel):
@@ -188,8 +211,8 @@ def register(data: RegisterIn, db: sqlite3.Connection = Depends(get_db)):
         raise HTTPException(400, "Name is required")
     if not EMAIL_RE.match(email):
         raise HTTPException(400, "Enter a valid email address")
-    if len(data.password) < 6:
-        raise HTTPException(400, "Password must be at least 6 characters")
+    if len(data.password) < 8:
+        raise HTTPException(400, "Password must be at least 8 characters")
     if db.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone():
         raise HTTPException(409, "This email is already registered")
     db.execute(
@@ -252,7 +275,7 @@ def process_file(file_id: int) -> None:
                 "UPDATE files SET status='failed', error=? WHERE id = ?", (str(e)[:300], file_id)
             )
         except Exception as e:  # unexpected problem: keep the message so it can be debugged
-            print(f"[asklens] processing failed for file {file_id}: {e!r}")
+            logger.exception("Processing failed for file_id=%s", file_id)
             conn.execute(
                 "UPDATE files SET status='failed', error=? WHERE id = ?",
                 (f"Processing failed: {e}"[:300], file_id),
@@ -392,7 +415,7 @@ def delete_file(
     try:
         rag.delete_file(user["id"], file_id)  # remove its chunks from the vector database
     except Exception as e:
-        print(f"[asklens] could not remove vectors for file {file_id}: {e!r}")
+        logger.exception("Could not remove vectors for file_id=%s", file_id)
     db.execute("DELETE FROM files WHERE id = ?", (file_id,))
     db.commit()
     return {"message": "Deleted"}
@@ -436,7 +459,7 @@ def ask(
     try:
         hits = rag.query(user["id"], question, k=TOP_K, file_ids=file_ids)
     except Exception as e:
-        print(f"[asklens] search failed: {e!r}")
+        logger.exception("Search failed for user_id=%s", user["id"])
         raise HTTPException(500, "Search failed. Check the backend terminal for details.")
     hits = [h for h in hits if h["meta"]["file_id"] in by_id]
     if not hits:
@@ -481,4 +504,17 @@ def ask(
 
 @app.get("/")
 def root():
-    return {"status": "AskLens API running"}
+    return {"status": "AskLens API running", "docs": "/docs"}
+
+
+@app.get("/health")
+def health():
+    """Lightweight liveness check; does not expose secrets or database contents."""
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=2)
+        conn.execute("SELECT 1")
+        conn.close()
+        return {"status": "healthy"}
+    except sqlite3.Error:
+        logger.exception("Health check failed")
+        raise HTTPException(status_code=503, detail="Database unavailable")

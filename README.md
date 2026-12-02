@@ -64,3 +64,77 @@ Open http://localhost:3000
 
 ## Before deploying
 Set a strong `SECRET_KEY` environment variable for the backend, and add your deployed frontend URL to `allow_origins` in `backend/main.py`.
+
+
+## Production-readiness additions
+
+This repository includes a starter Docker setup, a GitHub Actions CI workflow,
+backend smoke/unit tests, a `/health` endpoint, structured Python logging,
+SQLite WAL mode and indexes for common file lookups.
+
+### Run locally
+
+Backend (PowerShell):
+```powershell
+cd backend
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+Copy-Item .env.example .env
+# Edit .env and set LLM_API_KEY
+uvicorn main:app --reload
+```
+
+Frontend (second terminal):
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+Open `http://localhost:3000`. API docs: `http://localhost:8000/docs`.
+
+### Run with Docker Compose
+
+1. Copy `backend/.env.example` to `backend/.env`.
+2. Set a strong random `SECRET_KEY` and your `LLM_API_KEY`.
+3. Update `CORS_ORIGINS` to the exact frontend origin.
+4. Run from the repository root:
+```bash
+docker compose up --build
+```
+Frontend: `http://localhost:3000`; API health: `http://localhost:8000/health`.
+
+The Compose volume persists SQLite, uploads and ChromaDB data under `/data`.
+Back up this volume before upgrades. The frontend API URL is a build-time
+`NEXT_PUBLIC_API_URL`; set it to the public backend URL when building for a
+remote deployment.
+
+### Tests and checks
+
+```bash
+cd backend
+pytest -q
+```
+
+```bash
+cd frontend
+npm ci
+npm run lint
+npm run build
+```
+
+### Before a public production launch
+
+- Configure HTTPS and exact `CORS_ORIGINS`.
+- Set a unique random `SECRET_KEY`; never commit `.env`.
+- Configure `LLM_API_KEY` and monitor provider usage/cost.
+- Use managed PostgreSQL, object storage and a durable job queue before
+  running multiple backend replicas. Current SQLite, local file storage,
+  local ChromaDB and FastAPI background tasks are single-instance oriented.
+- Add a distributed rate limiter and move browser authentication from
+  `localStorage` to secure, HttpOnly, SameSite cookies before handling
+  sensitive production accounts.
+- Configure backups, retention/deletion policies and centralized monitoring.
+
+Do not describe the current deployment as horizontally scalable yet.
